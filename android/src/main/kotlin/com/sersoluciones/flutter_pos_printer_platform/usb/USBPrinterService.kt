@@ -73,7 +73,7 @@ class USBPrinterService private constructor(private var mHandler: Handler?) {
     )
     fun init(reactContext: Context?) {
         mContext = reactContext
-        mUSBManager = mContext!!.getSystemService(Context.USB_SERVICE) as UsbManager
+        mUSBManager = mContext!!.getSystemService(Context.USB_SERVICE) as? UsbManager
         mPermissionIndent = if (android.os.Build.VERSION.SDK_INT > android.os.Build.VERSION_CODES.TIRAMISU) {
             PendingIntent.getBroadcast(
                 mContext,
