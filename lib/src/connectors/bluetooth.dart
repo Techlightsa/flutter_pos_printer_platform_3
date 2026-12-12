@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_pos_printer_platform_image_3/discovery.dart';
@@ -234,9 +235,9 @@ class BluetoothPrinterConnector implements PrinterConnector<BluetoothPrinterInpu
   Future<bool> send(List<int> bytes) async {
     try {
       if (Platform.isAndroid) {
-        // final connected = await _connect();
-        // if (!connected) return false;
-        Map<String, dynamic> params = {"bytes": bytes};
+        // Raw bytes (Uint8List -> ByteArray), not a boxed List<int>: faster.
+        final data = bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+        Map<String, dynamic> params = {"bytes": data};
         return await flutterPrinterChannel.invokeMethod('sendDataByte', params);
       } else if (Platform.isIOS) {
         Map<String, Object> args = Map();

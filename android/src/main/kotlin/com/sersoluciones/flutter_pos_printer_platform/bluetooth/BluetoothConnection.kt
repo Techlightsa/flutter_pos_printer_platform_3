@@ -163,16 +163,17 @@ class BluetoothConnection constructor(handler: Handler) : IBluetoothConnection {
      * @param out The bytes to write
      * @see ConnectedThread.write
      */
-    override fun write(out: ByteArray?) {
+    override fun write(out: ByteArray?): Boolean {
+        if (out == null) return false
         // Create temporary object
         var r: ConnectedThread?
         // Synchronize a copy of the ConnectedThread
         synchronized(this) {
-            if (mState != BluetoothConstants.STATE_CONNECTED) return
+            if (mState != BluetoothConstants.STATE_CONNECTED) return false
             r = mConnectedThread
         }
         // Perform the write unsynchronized
-        r!!.write(out)
+        return r?.write(out) ?: false
 
 //        Log.d(BluetoothConnection.TAG, "envia: " + new String(out));
     }
@@ -300,6 +301,7 @@ class BluetoothConnection constructor(handler: Handler) : IBluetoothConnection {
         private val mmInStream: InputStream? = mmSocket.inputStream
         private val mmOutStream: OutputStream? = mmSocket.outputStream
         private val mmBuffer: ByteArray = ByteArray(1024) // mmBuffer store for the stream
+        private val replies = PrinterReplyWaiter()
 
         override fun run() {
             var numBytes: Int // bytes returned from read()
@@ -315,6 +317,13 @@ class BluetoothConnection constructor(handler: Handler) : IBluetoothConnection {
                     connectionLost()
                     break
                 }
+                if (numBytes < 0) {
+                    // End of stream: the printer closed the link. Without this the loop spun
+                    // forever posting MESSAGE_READ(-1).
+                    connectionLost()
+                    break
+                }
+                replies.onBytes(numBytes)
                 // Send the obtained bytes to the UI Activity
                 val readMsg = mHandler.obtainMessage(BluetoothConstants.MESSAGE_READ, numBytes, -1, mmBuffer)
                 readMsg.sendToTarget()
@@ -327,11 +336,28 @@ class BluetoothConnection constructor(handler: Handler) : IBluetoothConnection {
          *
          * @param bytes The bytes to write
          */
-        fun write(bytes: ByteArray?) {
-//            Log.d(TAG, "envia ConnectedThread MESSAGE_SEND_BT_CMD " + String(bytes!!))
+        /**
+         * Writes the job, then asks the printer for its status (DLE EOT 1) and waits for the
+         * answer, which proves every byte arrived — so the caller can disconnect without
+         * losing the receipt's tail. See [PrinterReplyWaiter].
+         */
+        fun write(job: ByteArray): Boolean {
+            val out = mmOutStream ?: return false
+            // Tall raster images in bands the printer can take (see RasterBander).
+            val bytes = RasterBander.band(job)
+            val started = System.currentTimeMillis()
+            val answered: Boolean
             try {
-                mmOutStream?.write(bytes)
+                // Paced: a burst overflows the printer's serial module (see PacedWriter).
+                PacedWriter().write(bytes) { off, len -> out.write(bytes, off, len); out.flush() }
+                val mark = replies.mark()
+                out.write(PrinterReplyWaiter.STATUS_REQUEST)
+                out.flush()
+                // The job already left at the printer's pace: only the stack's last chunks
+                // are still queued, so the floor wait is enough for a printer that never answers.
+                answered = replies.awaitAfter(mark, PrinterReplyWaiter.REPLY_TIMEOUT_MS)
             } catch (e: IOException) {
+                Log.e(TAG, "BT print FAILED: ${bytes.size} bytes: $e")
 //                Log.e(TAG, "Exception during write", e)
                 // Send a failure message back to the activity.
                 val writeErrorMsg = mHandler.obtainMessage(BluetoothConstants.MESSAGE_TOAST)
@@ -340,12 +366,19 @@ class BluetoothConnection constructor(handler: Handler) : IBluetoothConnection {
                 }
                 writeErrorMsg.data = bundle
                 mHandler.sendMessage(writeErrorMsg)
-                return
+                return false
             }
+            Log.i(
+                TAG,
+                "BT print ok: ${bytes.size} bytes, printer " +
+                    (if (answered) "confirmed" else "did not answer (waited)") +
+                    " in ${System.currentTimeMillis() - started} ms (paced ${PacedWriter.DEFAULT_BYTES_PER_S} B/s)"
+            )
 
             // Share the sent message back to the UI Activity
             val writtenMsg = mHandler.obtainMessage(BluetoothConstants.MESSAGE_WRITE, -1, -1, mmBuffer)
             writtenMsg.sendToTarget()
+            return true
         }
 
         fun cancel() {

@@ -30,6 +30,8 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
 import io.flutter.plugin.common.PluginRegistry
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import io.flutter.plugin.common.BinaryMessenger
 
 /** FlutterPosPrinterPlatformPlugin */
@@ -61,6 +63,10 @@ class FlutterPosPrinterPlatformPlugin : FlutterPlugin, MethodCallHandler, Plugin
     private lateinit var bluetoothService: BluetoothService
 
 
+
+    /** One writer thread for Bluetooth jobs, results answered on the main thread. */
+    private var btExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val usbHandler = object : Handler(Looper.getMainLooper()) {
 
@@ -165,11 +171,13 @@ class FlutterPosPrinterPlatformPlugin : FlutterPlugin, MethodCallHandler, Plugin
 
     override fun onAttachedToEngine(@NonNull flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         Log.d(TAG, "onAttachedToEngine")
+        if (btExecutor.isShutdown) btExecutor = Executors.newSingleThreadExecutor()
         binaryMessenger = flutterPluginBinding.binaryMessenger
     }
 
     override fun onDetachedFromEngine(@NonNull binding: FlutterPlugin.FlutterPluginBinding) {
         Log.d(TAG, "onDetachedFromEngine")
+        btExecutor.shutdown() // queued jobs finish; no new ones
         channel?.setMethodCallHandler(null)
         messageChannel?.setStreamHandler(null)
         messageUSBChannel?.setStreamHandler(null)
@@ -279,24 +287,34 @@ class FlutterPosPrinterPlatformPlugin : FlutterPlugin, MethodCallHandler, Plugin
             }
 
             call.method.equals("disconnect") -> {
-                try {
-                    bluetoothService.setHandler(bluetoothHandler)
-                    bluetoothService.bluetoothDisconnect()
-                    result.success(true)
-                } catch (e: Exception) {
-                    result.success(false)
+                // On the BT thread: runs after any queued print job, never in the middle of one.
+                btExecutor.execute {
+                    val ok = try {
+                        bluetoothService.setHandler(bluetoothHandler)
+                        bluetoothService.bluetoothDisconnect()
+                        true
+                    } catch (e: Exception) {
+                        false
+                    }
+                    mainHandler.post { result.success(ok) }
                 }
-
             }
 
             call.method.equals("sendDataByte") -> {
                 if (verifyIsBluetoothIsOn()) {
                     bluetoothService.setHandler(bluetoothHandler)
-                    val listInt: ArrayList<Int>? = call.argument("bytes")
-                    val ints = listInt!!.toIntArray()
-                    val bytes = ints.foldIndexed(ByteArray(ints.size)) { i, a, v -> a.apply { set(i, v.toByte()) } }
-                    val res = bluetoothService.sendDataByte(bytes)
-                    result.success(res)
+                    // Uint8List arrives as ByteArray (fast path); a List<int> still works.
+                    val bytes: ByteArray? = when (val raw: Any? = call.argument("bytes")) {
+                        is ByteArray -> raw
+                        is List<*> -> ByteArray(raw.size) { i -> ((raw[i] as Number).toInt()).toByte() }
+                        else -> null
+                    }
+                    // Off the main thread: the write and the printer's confirmation can take
+                    // seconds for a long receipt; one thread keeps jobs whole and in order.
+                    btExecutor.execute {
+                        val res = bluetoothService.sendDataByte(bytes)
+                        mainHandler.post { result.success(res) }
+                    }
                 } else {
                     result.success(false)
                 }
@@ -304,8 +322,10 @@ class FlutterPosPrinterPlatformPlugin : FlutterPlugin, MethodCallHandler, Plugin
             call.method.equals("sendText") -> {
                 if (verifyIsBluetoothIsOn()) {
                     val text: String? = call.argument("text")
-                    bluetoothService.sendData(text!!)
-                    result.success(true)
+                    btExecutor.execute {
+                        val res = text != null && bluetoothService.sendData(text)
+                        mainHandler.post { result.success(res) }
+                    }
                 } else {
                     result.success(false)
                 }

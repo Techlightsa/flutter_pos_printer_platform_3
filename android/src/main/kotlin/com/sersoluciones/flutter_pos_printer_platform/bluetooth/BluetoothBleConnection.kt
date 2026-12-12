@@ -10,6 +10,8 @@ import com.sersoluciones.flutter_pos_printer_platform.bluetooth.SampleGattAttrib
 import com.sersoluciones.flutter_pos_printer_platform.bluetooth.SampleGattAttributes.Companion.HEART_RATE_MEASUREMENT
 import io.flutter.plugin.common.MethodChannel
 import java.util.*
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "BluetoothBleConnection"
 
@@ -21,6 +23,13 @@ class BluetoothBleConnection(
 
     private var bluetoothGatt: BluetoothGatt? = null
     private var mCharacteristic: BluetoothGattCharacteristic? = null
+
+    // Print path: the characteristic we write to, the negotiated MTU, and the
+    // one-GATT-operation-at-a-time handshake with onCharacteristicWrite.
+    @Volatile private var mtu: Int = 23
+    @Volatile private var ready = CountDownLatch(1)
+    private val writeLock = Object()
+    @Volatile private var writeStatus: Int? = null
     private var mState: Int = BluetoothConstants.STATE_NONE
 
     /**
@@ -49,6 +58,16 @@ class BluetoothBleConnection(
         if (!address.matches(Regex(BluetoothConstants.BLUETOOTH_REGEX))) return
         if (mState == BluetoothConstants.STATE_CONNECTED) return
         state = BluetoothConstants.STATE_CONNECTING
+        ready = CountDownLatch(1)
+        mtu = 23
+        mCharacteristic = null
+        // Close a previous GATT client first: the old code leaked one per connect, so
+        // several clients hit the same printer and service discovery stalled (device run
+        // 2026-12-12: client_if 44/45/48 on one MHT-P80F).
+        bluetoothGatt?.let { old ->
+            try { old.disconnect(); old.close() } catch (e: Exception) { }
+        }
+        bluetoothGatt = null
 
         BluetoothAdapter.getDefaultAdapter()?.let { adapter ->
             try {
@@ -93,6 +112,12 @@ class BluetoothBleConnection(
      * finish connection
      */
     override fun stop() {
+        // Wake a write that waits for a callback that will never come.
+        synchronized(writeLock) {
+            writeStatus = -1
+            writeLock.notifyAll()
+        }
+        ready.countDown()
         bluetoothGatt?.let { gatt ->
             gatt.disconnect()
             gatt.close()
@@ -101,25 +126,63 @@ class BluetoothBleConnection(
         }
     }
 
-    override fun write(out: ByteArray?) {
-        mCharacteristic?.let { characteristic ->
-//            val writeType = when {
-//                characteristic.isWritable() -> BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-//                characteristic.isWritableWithoutResponse() -> {
-//                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-//                }
-//                else -> error("Characteristic ${characteristic.uuid} cannot be written to")
-//            }
-
-            bluetoothGatt?.let { gatt ->
-                characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                characteristic.value = out
-                gatt.writeCharacteristic(mCharacteristic)
-                // Share the sent message back to the UI Activity
-                mHandler.obtainMessage(BluetoothConstants.MESSAGE_WRITE, -1, -1, out)
-                    .sendToTarget()
-            } ?: error("Not connected to a BLE device!")
+    override fun write(out: ByteArray?): Boolean {
+        if (out == null) return false
+        // Connected is reported before services/MTU are known: wait for them (bounded).
+        if (!ready.await(READY_WAIT_MS, TimeUnit.MILLISECONDS)) {
+            Log.e(TAG, "BLE print FAILED: printer not ready (no writable characteristic)")
+            return false
         }
+        val gatt = bluetoothGatt ?: return false
+        val characteristic = mCharacteristic ?: return false
+        val noResponse = characteristic.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0
+        val writeType = if (noResponse) BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        val started = System.currentTimeMillis()
+        val outcome = BleSliceWriter(maxOf(20, mtu - 3)).write(out, { slice ->
+            synchronized(writeLock) { writeStatus = null }
+            startWrite(gatt, characteristic, slice, writeType)
+        }, {
+            synchronized(writeLock) {
+                val end = System.currentTimeMillis() + SLICE_WAIT_MS
+                while (writeStatus == null) {
+                    val left = end - System.currentTimeMillis()
+                    if (left <= 0) break
+                    writeLock.wait(left)
+                }
+                when (val status = writeStatus) {
+                    // Some stacks never call back for write-without-response: the stack
+                    // accepted it, so it counts as sent (re-sending would print it twice).
+                    // A write WITH response and no answer is unknown (null): the job stops.
+                    null -> if (noResponse) true else null
+                    else -> status == BluetoothGatt.GATT_SUCCESS
+                }
+            }
+        })
+        if (outcome.ok) {
+            Log.i(TAG, "BLE print ok: ${outcome.total} bytes in ${maxOf(20, mtu - 3)}-byte slices, retries ${outcome.retries}, ${System.currentTimeMillis() - started} ms")
+        } else {
+            Log.e(TAG, "BLE print FAILED: sent ${outcome.sent}/${outcome.total} bytes, retries ${outcome.retries}")
+        }
+        return outcome.ok
+    }
+
+    @Suppress("DEPRECATION")
+    private fun startWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, slice: ByteArray, writeType: Int): Boolean {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            gatt.writeCharacteristic(characteristic, slice, writeType) == BluetoothStatusCodes.SUCCESS
+        } else {
+            characteristic.writeType = writeType
+            characteristic.value = slice
+            gatt.writeCharacteristic(characteristic)
+        }
+    }
+
+    /** The first characteristic that accepts writes (without response preferred). */
+    private fun pickWriteCharacteristic(services: List<BluetoothGattService>?): BluetoothGattCharacteristic? {
+        val all = services?.flatMap { it.characteristics } ?: return null
+        return all.firstOrNull { it.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0 }
+            ?: all.firstOrNull { it.properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0 }
     }
 
     /***
@@ -167,17 +230,36 @@ class BluetoothBleConnection(
                     }
 
                     state = BluetoothConstants.STATE_NONE
+                    // Link gone: a write waiting for services fails now (not after 15 s), and
+                    // one waiting for a slice callback wakes up.
+                    mCharacteristic = null
+                    ready.countDown()
+                    synchronized(writeLock) {
+                        writeStatus = -1
+                        writeLock.notifyAll()
+                    }
                 }
             }
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt?, status: Int) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
-
-                displayGattServices(getSupportedGattServices())
+                // Print path: pick a WRITABLE characteristic (the old code took the last one
+                // with a notify descriptor, and wrote descriptors back to back), then ask for
+                // a bigger MTU; ready once the MTU answer is in.
+                mCharacteristic = pickWriteCharacteristic(getSupportedGattServices())
+                Log.i(TAG, "BLE write characteristic: ${mCharacteristic?.uuid}")
+                if (mCharacteristic == null || gatt?.requestMtu(REQUESTED_MTU) != true) ready.countDown()
             } else {
                 Log.w(TAG, "onServicesDiscovered received: $status")
+                ready.countDown() // no characteristic: a waiting write fails now, not after 15 s
             }
+        }
+
+        override fun onMtuChanged(gatt: BluetoothGatt?, newMtu: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) mtu = newMtu
+            Log.i(TAG, "BLE MTU $mtu (status $status)")
+            ready.countDown()
         }
 
         override fun onCharacteristicRead(
@@ -202,13 +284,14 @@ class BluetoothBleConnection(
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            synchronized(writeLock) {
+                writeStatus = status
+                writeLock.notifyAll()
+            }
             with(characteristic) {
                 when (status) {
                     BluetoothGatt.GATT_SUCCESS -> {
-                        Log.i(
-                            "BluetoothGattCallback",
-                            "Wrote to characteristic $uuid | value: $value"
-                        )
+                        // (no per-slice log: thousands of slices per receipt)
                     }
                     BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH -> {
                         Log.e("BluetoothGattCallback", "Write exceeded connection ATT MTU!")
@@ -374,6 +457,9 @@ class BluetoothBleConnection(
 
 
     companion object {
+        private const val REQUESTED_MTU = 512
+        private const val READY_WAIT_MS = 15_000L // the stack pauses discovery until the remote version is read (~9 s seen)
+        private const val SLICE_WAIT_MS = 2_000L
 
         val UUID_HEART_RATE_MEASUREMENT: UUID =
             UUID.fromString(HEART_RATE_MEASUREMENT)

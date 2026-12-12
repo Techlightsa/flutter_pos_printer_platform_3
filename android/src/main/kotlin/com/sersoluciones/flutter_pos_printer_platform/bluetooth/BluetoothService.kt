@@ -198,16 +198,18 @@ class BluetoothService(private var bluetoothHandler: Handler?) {
     ////////////////////////////////////////////////////////////////////////////////////////////////
     // Comandos de envio por Bluetooth
     ////////////////////////////////////////////////////////////////////////////////////////////////
-    fun sendData(data: String) {
+    fun sendData(data: String): Boolean {
         if (bluetoothConnection?.state == BluetoothConstants.STATE_CONNECTED) {
-            bluetoothConnection?.write(data.toByteArray())
+            return bluetoothConnection?.write(data.toByteArray()) ?: false
         }
+        return false
     }
 
+    /** The real result: false when not connected or the write failed (it used to say true). */
     fun sendDataByte(bytes: ByteArray?): Boolean {
+        if (bytes == null) return false
         if (bluetoothConnection?.state == BluetoothConstants.STATE_CONNECTED) {
-            bluetoothConnection?.write(bytes!!)
-            return true
+            return bluetoothConnection?.write(bytes) ?: false
         }
         return false
     }
