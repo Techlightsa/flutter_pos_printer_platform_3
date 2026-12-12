@@ -186,7 +186,10 @@ class UsbPrinterConnector implements PrinterConnector<UsbPrinterInput> {
       try {
         // final connected = await _connect();
         // if (!connected) return false;
-        Map<String, dynamic> params = {"bytes": bytes};
+        // Raw bytes, not a List<int>: the channel then copies one byte[] instead of
+        // encoding every byte as a tagged int and boxing it into ArrayList<Integer>.
+        final data = bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+        Map<String, dynamic> params = {"bytes": data};
         return await flutterPrinterChannel.invokeMethod('printBytes', params);
       } catch (e) {
         return false;

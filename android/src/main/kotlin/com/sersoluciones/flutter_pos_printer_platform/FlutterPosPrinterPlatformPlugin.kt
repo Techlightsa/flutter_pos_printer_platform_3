@@ -333,7 +333,13 @@ class FlutterPosPrinterPlatformPlugin : FlutterPlugin, MethodCallHandler, Plugin
                 printRawData(raw, result)
             }
             call.method.equals("printBytes") -> {
-                val bytes: ArrayList<Int>? = call.argument("bytes")
+                // Uint8List arrives as ByteArray (fast path); a List<int> from an
+                // older Dart side still arrives as ArrayList<Int>.
+                val bytes: ByteArray? = when (val raw: Any? = call.argument("bytes")) {
+                    is ByteArray -> raw
+                    is List<*> -> ByteArray(raw.size) { i -> ((raw[i] as Number).toInt()).toByte() }
+                    else -> null
+                }
                 printBytes(bytes, result)
             }
             else -> {
@@ -393,25 +399,28 @@ class FlutterPosPrinterPlatformPlugin : FlutterPlugin, MethodCallHandler, Plugin
     private fun printText(text: String?, result: Result) {
         if (text.isNullOrEmpty()) return
         adapter.setHandler(usbHandler)
-        adapter.printText(text)
-        result.success(true)
+        // The real answer: false when the USB connection could not be opened
+        // (it used to say true even then, so the app never saw the failure).
+        result.success(adapter.printText(text))
     }
 
     private fun printRawData(base64Data: String?, result: Result) {
         if (base64Data.isNullOrEmpty()) return
         adapter.setHandler(usbHandler)
-        adapter.printRawData(base64Data)
-        result.success(true)
+        // The real answer: false when the USB connection could not be opened
+        // (it used to say true even then, so the app never saw the failure).
+        result.success(adapter.printRawData(base64Data))
     }
 
-    private fun printBytes(bytes: ArrayList<Int>?, result: Result) {
+    private fun printBytes(bytes: ByteArray?, result: Result) {
         if (bytes == null) {
             result.success(false)
             return
         }
         adapter.setHandler(usbHandler)
-        adapter.printBytes(bytes)
-        result.success(true)
+        // The real answer: false when the USB connection could not be opened
+        // (it used to say true even then, so the app never saw the failure).
+        result.success(adapter.printBytes(bytes))
     }
 
     private fun checkPermissions(): Boolean {

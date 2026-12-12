@@ -14,6 +14,9 @@ import android.widget.Toast
 import com.sersoluciones.flutter_pos_printer_platform.R
 import java.nio.charset.Charset
 import java.util.*
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class USBPrinterService private constructor(private var mHandler: Handler?) {
     private var mContext: Context? = null
@@ -122,6 +125,9 @@ class USBPrinterService private constructor(private var mHandler: Handler?) {
     fun selectDevice(vendorId: Int, productId: Int): Boolean {
 //        Log.v(LOG_TAG, " status usb ______ $state")
         if ((mUsbDevice == null) || (mUsbDevice!!.vendorId != vendorId) || (mUsbDevice!!.productId != productId)) {
+            // Switching to another USB printer closes the current connection: let the
+            // jobs already queued for the current one finish first (bounded wait).
+            drainPrintQueue()
             synchronized(printLock) {
                 closeConnectionIfExists()
                 val usbDevices: List<UsbDevice> = deviceList
@@ -186,84 +192,75 @@ class USBPrinterService private constructor(private var mHandler: Handler?) {
 
     fun printText(text: String): Boolean {
         Log.v(LOG_TAG, "Printing text")
-        val isConnected = openConnection()
-        return if (isConnected) {
-            Log.v(LOG_TAG, "Connected to device")
-            Thread {
-                synchronized(printLock) {
-                    val bytes: ByteArray = text.toByteArray(Charset.forName("UTF-8"))
-                    val b: Int = mUsbDeviceConnection!!.bulkTransfer(mEndPoint, bytes, bytes.size, 100000)
-                    Log.i(LOG_TAG, "Return code: $b")
-                }
-            }.start()
-            true
-        } else {
-            Log.v(LOG_TAG, "Failed to connect to device")
-            false
-        }
+        return enqueue(text.toByteArray(Charset.forName("UTF-8")))
     }
 
     fun printRawData(data: String): Boolean {
-        Log.v(LOG_TAG, "Printing raw data: $data")
-        val isConnected = openConnection()
-        return if (isConnected) {
-            Log.v(LOG_TAG, "Connected to device")
-            Thread {
-                synchronized(printLock) {
-                    val bytes: ByteArray = Base64.decode(data, Base64.DEFAULT)
-                    val b: Int = mUsbDeviceConnection!!.bulkTransfer(mEndPoint, bytes, bytes.size, 100000)
-                    Log.i(LOG_TAG, "Return code: $b")
-                }
-            }.start()
-            true
-        } else {
-            Log.v(LOG_TAG, "Failed to connected to device")
-            false
-        }
+        Log.v(LOG_TAG, "Printing raw data")
+        return enqueue(Base64.decode(data, Base64.DEFAULT))
     }
 
     fun printBytes(bytes: ArrayList<Int>): Boolean {
         Log.v(LOG_TAG, "Printing bytes")
-        val isConnected = openConnection()
-        if (isConnected) {
-            val chunkSize = mEndPoint!!.maxPacketSize
-            Log.v(LOG_TAG, "Max Packet Size: $chunkSize")
-            Log.v(LOG_TAG, "Connected to device")
-            Thread {
-                synchronized(printLock) {
-                    val vectorData: Vector<Byte> = Vector()
-                    for (i in bytes.indices) {
-                        val `val`: Int = bytes[i]
-                        vectorData.add(`val`.toByte())
-                    }
-                    val temp: Array<Any> = vectorData.toTypedArray()
-                    val byteData = ByteArray(temp.size)
-                    for (i in temp.indices) {
-                        byteData[i] = temp[i] as Byte
-                    }
-                    var b = 0
-                    if (mUsbDeviceConnection != null) {
-                        if (byteData.size > chunkSize) {
-                            var chunks: Int = byteData.size / chunkSize
-                            if (byteData.size % chunkSize > 0) {
-                                ++chunks
-                            }
-                            for (i in 0 until chunks) {
-//                                val buffer: ByteArray = byteData.copyOfRange(i * chunkSize, chunkSize + i * chunkSize)
-                                val buffer: ByteArray = Arrays.copyOfRange(byteData, i * chunkSize, chunkSize + i * chunkSize)
-                                b = mUsbDeviceConnection!!.bulkTransfer(mEndPoint, buffer, chunkSize, 100000)
-                            }
-                        } else {
-                            b = mUsbDeviceConnection!!.bulkTransfer(mEndPoint, byteData, byteData.size, 100000)
-                        }
-                        Log.i(LOG_TAG, "Return code: $b")
-                    }
-                }
-            }.start()
-            return true
-        } else {
-            Log.v(LOG_TAG, "Failed to connected to device")
+        val data = ByteArray(bytes.size)
+        for (i in bytes.indices) {
+            data[i] = bytes[i].toByte()
+        }
+        return enqueue(data)
+    }
+
+    fun printBytes(bytes: ByteArray): Boolean {
+        Log.v(LOG_TAG, "Printing bytes")
+        return enqueue(bytes)
+    }
+
+    /**
+     * Opens the connection (on the caller's thread, as before, so a missing device
+     * still answers false at once) and queues the job on ONE writer thread. One
+     * thread = jobs reach the printer whole and in the order they were sent; the
+     * old code started a new Thread per job, so two jobs could race for the lock
+     * and print in the wrong order.
+     */
+    private fun enqueue(data: ByteArray): Boolean {
+        if (!openConnection()) {
+            Log.v(LOG_TAG, "Failed to connect to device")
             return false
+        }
+        Log.v(LOG_TAG, "Connected to device, queued ${data.size} bytes")
+        printExecutor.execute { writeJob(data) }
+        return true
+    }
+
+    private fun drainPrintQueue() {
+        try {
+            printExecutor.submit {}.get(DRAIN_WAIT_SECONDS, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "USB print queue still busy after ${DRAIN_WAIT_SECONDS}s: $e")
+        }
+    }
+
+    private fun writeJob(data: ByteArray) {
+        synchronized(printLock) {
+            // Read the connection once: a detach on the main thread may null the
+            // fields mid-job; the local copies then just fail and are reported.
+            val connection = mUsbDeviceConnection
+            val endpoint = mEndPoint
+            if (connection == null || endpoint == null) {
+                Log.e(LOG_TAG, "USB print dropped: no connection (${data.size} bytes)")
+                return
+            }
+            val outcome = UsbBulkWriter(UsbBulkWriter.DEFAULT_CHUNK).write(data) { buffer, offset, length ->
+                connection.bulkTransfer(endpoint, buffer, offset, length, UsbBulkWriter.TRANSFER_TIMEOUT_MS)
+            }
+            if (outcome.ok) {
+                Log.i(LOG_TAG, "USB print ok: ${outcome.total} bytes, retries ${outcome.failures}")
+            } else {
+                Log.e(
+                    LOG_TAG,
+                    "USB print FAILED: sent ${outcome.sent}/${outcome.total} bytes, " +
+                        "failures ${outcome.failures}, last code ${outcome.lastCode}"
+                )
+            }
         }
     }
 
@@ -279,6 +276,10 @@ class USBPrinterService private constructor(private var mHandler: Handler?) {
         const val STATE_USB_CONNECTED = 3 // now connected to a remote device
 
         private val printLock = Any()
+
+        /** Single writer thread: USB jobs are sent one after another, in order. */
+        private val printExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+        private const val DRAIN_WAIT_SECONDS = 10L
 
         fun getInstance(handler: Handler): USBPrinterService {
             if (mInstance == null) {
